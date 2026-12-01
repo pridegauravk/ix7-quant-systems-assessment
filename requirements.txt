@@ -1,0 +1,3 @@
+# Only third-party dependency: websockets (asyncio WebSocket client/server).
+# Everything else is Python standard library. Tests use stdlib unittest.
+websockets==17.4
