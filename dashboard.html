@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IX7 — Live Market Dashboard</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+         margin: 0; background: #0f172a; color: #e2e8f0; }
+  header { padding: 16px 24px; background: #1e293b; display: flex;
+           align-items: center; gap: 16px; flex-wrap: wrap; }
+  header h1 { font-size: 20px; margin: 0; }
+  header p { margin: 0; color: #94a3b8; font-size: 13px; }
+  #status { margin-left: auto; padding: 6px 12px; border-radius: 999px;
+            font-size: 13px; font-weight: 600; background: #854d0e; color: #fef08a; }
+  #status.on { background: #14532d; color: #bbf7d0; }
+  main { padding: 20px 24px; max-width: 1100px; margin: 0 auto; }
+  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .05em;
+       color: #94a3b8; margin: 24px 0 10px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .card { background: #1e293b; border-radius: 10px; padding: 14px 16px; }
+  .card .sym { font-size: 13px; color: #94a3b8; }
+  .card .price { font-size: 28px; font-weight: 700; margin: 4px 0; }
+  .card .meta { font-size: 12px; color: #94a3b8; }
+  .up { color: #4ade80; } .down { color: #f87171; } .flat { color: #94a3b8; }
+  table { width: 100%; border-collapse: collapse; background: #1e293b;
+          border-radius: 10px; overflow: hidden; font-size: 13px; }
+  th, td { padding: 8px 12px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { background: #334155; color: #cbd5e1; font-weight: 600; }
+  tr:nth-child(even) td { background: #16213a; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; }
+  .pill.live { background: #14532d; color: #bbf7d0; }
+  .pill.done { background: #334155; color: #cbd5e1; }
+  .hint { background: #1e293b; border-left: 4px solid #0ea5e9; padding: 10px 14px;
+          border-radius: 6px; font-size: 13px; color: #cbd5e1; }
+  code { background: #0f172a; padding: 2px 6px; border-radius: 4px; }
+  footer { padding: 16px 24px; color: #64748b; font-size: 12px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>IX7 — Live Market Dashboard</h1>
+  <p>Live ticks &amp; 1-minute candles from the local feed</p>
+  <span id="status">Waiting for feed…</span>
+</header>
+<main>
+  <div class="hint">
+    Start the feed first in a terminal:
+    <code>python -m market_data.run</code> — then open this file in a browser.
+    The page connects to the feed at <code>ws://127.0.0.1:8765</code> and
+    reconnects on its own if the feed restarts.
+  </div>
+
+  <h2>Latest price</h2>
+  <div class="cards" id="cards"></div>
+
+  <h2>1-minute candles <span id="candle-count" style="text-transform:none"></span></h2>
+  <table>
+    <thead><tr><th>Instrument</th><th>Window start (UTC)</th><th>Open</th><th>High</th>
+    <th>Low</th><th>Close</th><th>Volume</th><th>Status</th></tr></thead>
+    <tbody id="candles"></tbody>
+  </table>
+
+  <h2>Latest ticks</h2>
+  <table>
+    <thead><tr><th>Instrument</th><th>Time (UTC)</th><th>Price</th><th>Qty</th></tr></thead>
+    <tbody id="ticks"></tbody>
+  </table>
+</main>
+<footer>
+  <span id="stats">0 ticks received</span> · Data is simulated by the local
+  tick publisher — not a real exchange feed.
+</footer>
+
+<script>
+"use strict";
+
+// ---- state ---------------------------------------------------------------
+const WS_URL = "ws://127.0.0.1:8765";
+const INSTRUMENTS = ["INFY", "RELIANCE", "TCS"];
+const latest = {};    // instrument -> {ltp, ltq, timestamp, open, ticks}
+const candles = {};   // "SYM|minuteISO" -> {instrument, start, open, high, low, close, volume, complete}
+const recentTicks = []; // newest first, max 15
+let ticksReceived = 0;
+let ws = null;
+let renderTimer = null;
+
+const $ = (id) => document.getElementById(id);
+
+// ---- candle logic (mirrors market_data/candles.py) -----------------------
+function minuteStart(ts) {
+  const d = new Date(ts);
+  d.setUTCSeconds(0, 0);
+  return d;
+}
+
+function applyTick(tick) {
+  const start = minuteStart(tick.timestamp);
+  const key = tick.instrument + "|" + start.toISOString();
+  let c = candles[key];
+  if (!c) {
+    // A tick in a new minute finalises any still-open candle for this instrument.
+    for (const k of Object.keys(candles)) {
+      const old = candles[k];
+      if (old.instrument === tick.instrument && !old.complete &&
+          new Date(old.start) < start) {
+        old.complete = true;
+      }
+    }
+    c = candles[key] = { instrument: tick.instrument, start: start.toISOString(),
+      open: tick.ltp, high: tick.ltp, low: tick.ltp, close: tick.ltp,
+      volume: tick.ltq, complete: false };
+  } else {
+    c.high = Math.max(c.high, tick.ltp);
+    c.low = Math.min(c.low, tick.ltp);
+    c.close = tick.ltp;
+    c.volume += tick.ltq;
+  }
+}
+
+// ---- rendering -----------------------------------------------------------
+function fmt(n) { return Number(n).toFixed(2); }
+
+function render() {
+  // price cards
+  $("cards").innerHTML = INSTRUMENTS.map((sym) => {
+    const t = latest[sym];
+    if (!t) {
+      return `<div class="card"><div class="sym">${sym}</div>` +
+        `<div class="price">—</div><div class="meta">no ticks yet</div></div>`;
+    }
+    const chg = t.ltp - t.open;
+    const cls = chg > 0 ? "up" : (chg < 0 ? "down" : "flat");
+    const sign = chg > 0 ? "+" : "";
+    return `<div class="card"><div class="sym">${sym}</div>` +
+      `<div class="price">${fmt(t.ltp)}</div>` +
+      `<div class="meta"><span class="${cls}">${sign}${fmt(chg)} today</span>` +
+      ` · qty ${t.ltq} · ${t.ticks} ticks<br>` +
+      `last ${new Date(t.timestamp).toISOString().slice(11, 19)} UTC</div></div>`;
+  }).join("");
+
+  // candles, newest first
+  const rows = Object.values(candles).sort((a, b) =>
+    (b.start < a.start ? -1 : b.start > a.start ? 1 : 0));
+  $("candle-count").textContent = rows.length ? `(${rows.length})` : "";
+  $("candles").innerHTML = rows.slice(0, 30).map((c) =>
+    `<tr><td>${c.instrument}</td><td>${c.start.slice(0, 19).replace("T", " ")}</td>` +
+    `<td>${fmt(c.open)}</td><td>${fmt(c.high)}</td><td>${fmt(c.low)}</td>` +
+    `<td>${fmt(c.close)}</td><td>${c.volume}</td>` +
+    `<td><span class="pill ${c.complete ? "done" : "live"}">` +
+    `${c.complete ? "complete" : "live"}</span></td></tr>`).join("") ||
+    `<tr><td colspan="8">No candles yet — waiting for ticks.</td></tr>`;
+
+  // latest ticks
+  $("ticks").innerHTML = recentTicks.map((t) =>
+    `<tr><td>${t.instrument}</td><td>${t.timestamp.slice(11, 19)}</td>` +
+    `<td>${fmt(t.ltp)}</td><td>${t.ltq}</td></tr>`).join("") ||
+    `<tr><td colspan="4">No ticks yet.</td></tr>`;
+
+  $("stats").textContent = `${ticksReceived} ticks received`;
+}
+
+// ---- feed connection -----------------------------------------------------
+function connect() {
+  const statusEl = $("status");
+  statusEl.textContent = "Waiting for feed…";
+  statusEl.classList.remove("on");
+  ws = new WebSocket(WS_URL);
+
+  ws.onopen = () => {
+    statusEl.textContent = "● Connected to feed";
+    statusEl.classList.add("on");
+  };
+  ws.onmessage = (event) => {
+    let tick;
+    try { tick = JSON.parse(event.data); } catch (e) { return; }
+    if (typeof tick.instrument !== "string" ||
+        typeof tick.ltp !== "number" ||
+        typeof tick.ltq !== "number" ||
+        isNaN(Date.parse(tick.timestamp))) { return; } // drop invalid ticks
+    ticksReceived++;
+    const prev = latest[tick.instrument];
+    latest[tick.instrument] = { ltp: tick.ltp, ltq: tick.ltq,
+      timestamp: tick.timestamp,
+      open: prev ? prev.open : tick.ltp,
+      ticks: (prev ? prev.ticks : 0) + 1 };
+    applyTick(tick);
+    recentTicks.unshift(tick);
+    if (recentTicks.length > 15) recentTicks.pop();
+  };
+  ws.onclose = () => {
+    statusEl.textContent = "Feed disconnected — retrying…";
+    statusEl.classList.remove("on");
+    setTimeout(connect, 2000); // auto-reconnect
+  };
+  ws.onerror = () => { try { ws.close(); } catch (e) { /* reconnect via onclose */ } };
+}
+
+connect();
+renderTimer = setInterval(render, 250); // re-render 4x a second, not per tick
+render();
+</script>
+</body>
+</html>
