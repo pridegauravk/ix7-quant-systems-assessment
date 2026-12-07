@@ -32,6 +32,28 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
+## Live dashboard
+
+`dashboard.html` is a no-build, no-dependency web page that shows the feed
+live: latest price per instrument, 1-minute candles as they form, and the
+latest ticks. It connects straight to the tick publisher's WebSocket, so it
+is a second client alongside the Python one — the publisher broadcasts to
+every connected client.
+
+```bash
+# Terminal 1: start the feed
+python -m market_data.run
+
+# Then open dashboard.html in a browser (double-click it).
+# It connects to ws://127.0.0.1:8765 and reconnects on its own
+# if the feed restarts.
+```
+
+The candles on the page are built in the browser from the same ticks, using
+the same rules as `market_data/candles.py` (exchange timestamps, 1-minute
+windows). The CSV in `data/candles.csv` is still the record the Python
+module writes.
+
 ## Module 1 — Live Market Data
 
 ### How it works
